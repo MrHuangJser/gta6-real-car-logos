@@ -181,7 +181,7 @@ fn named(exe: &Exe, a: &Archive, n: &str) -> (u64, Option<u8>, Option<u32>) {
 }
 fn find<'a>(exe: &Exe, a: &'a Archive, n: &str) -> Result<&'a Entry> {
     let (name, ty, _) = named(exe, a, n);
-    a.entries.iter().find(|e| e.name == name && e.ty == ty).with_context(|| format!("{}: {n} introuvable / not found", a.label))
+    a.entries.iter().find(|e| e.name == name && e.ty == ty).with_context(|| format!("{}: 未找到 {n} / not found", a.label))
 }
 fn nested_of(p: &Value) -> Vec<String> {
     p["nested"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
@@ -423,14 +423,14 @@ struct Pack {
     blob: usize,
 }
 fn open_pack(p: &Path) -> Result<Pack> {
-    let data = std::fs::read(p).with_context(|| format!("{} : introuvable, dezippe tout le dossier / unzip the whole folder", p.display()))?;
-    ensure!(data.len() > 16 && &data[..8] == MAGIC, "logos.pak : fichier abime / damaged file");
+    let data = std::fs::read(p).with_context(|| format!("{} : 文件未找到，请完整解压整个压缩包 / unzip the whole folder", p.display()))?;
+    ensure!(data.len() > 16 && &data[..8] == MAGIC, "logos.pak : 文件已损坏 / damaged file");
     let n = u64::from_le_bytes(data[8..16].try_into()?) as usize;
-    let head = serde_json::from_slice(data.get(16..16usize.saturating_add(n)).context("logos.pak : fichier abime / damaged file")?)?;
+    let head = serde_json::from_slice(data.get(16..16usize.saturating_add(n)).context("logos.pak : 文件已损坏 / damaged file")?)?;
     Ok(Pack { head, data, blob: 16 + n })
 }
 fn patches(p: &Pack) -> Result<&Vec<Value>> {
-    p.head["patches"].as_array().context("logos.pak : fichier abime / damaged file")
+    p.head["patches"].as_array().context("logos.pak : 文件已损坏 / damaged file")
 }
 
 const VERSION: &str = "不支持的游戏版本（仅支持 Xbox 1.0.2.1） / not the supported game version (Xbox 1.0.2.1)";
@@ -441,7 +441,7 @@ const ZH_PATCH_NAME: &str = "noms_chinesesimp.carpatch";
 
 fn packed<'a>(pack: &'a Pack, e: &Value) -> Result<&'a [u8]> {
     let at = pack.blob + e["at"].as_u64().context("at")? as usize;
-    pack.data.get(at..at + e["len"].as_u64().context("len")? as usize).context("logos.pak : fichier abime / damaged file")
+    pack.data.get(at..at + e["len"].as_u64().context("len")? as usize).context("logos.pak : 文件已损坏 / damaged file")
 }
 
 fn check_game(game: &Path, pack: &Pack) -> Result<()> {
@@ -543,7 +543,7 @@ fn ask(q: &str) -> Result<String> {
     print!("{q}\n> ");
     std::io::stdout().flush()?;
     let mut s = String::new();
-    ensure!(std::io::stdin().read_line(&mut s)? > 0, "pas de reponse / no answer");
+    ensure!(std::io::stdin().read_line(&mut s)? > 0, "未收到输入响应 / no answer");
     Ok(s.trim().trim_matches('"').trim().to_string())
 }
 fn yes(q: &str) -> Result<bool> {
@@ -594,7 +594,7 @@ fn undo(mods: &Path) -> Result<bool> {
         let n = text(f, "name")?;
         ensure!(Path::new(n).components().count() == 1 && (n == DLL || n.ends_with(".carpatch")), "liste.json");
         if f["saved"].as_bool() == Some(true) {
-            ensure!(save.join(n).is_file() || !place(n).is_file() || sha_file(&place(n))? != text(f, "sha")?, "{n} : sauvegarde absente / backup missing");
+            ensure!(save.join(n).is_file() || !place(n).is_file() || sha_file(&place(n))? != text(f, "sha")?, "{n} : 缺少备份文件 / backup missing");
         }
     }
     for f in files {
@@ -603,7 +603,7 @@ fn undo(mods: &Path) -> Result<bool> {
         // a file that someone changed since is not ours any more
         if p.is_file() && sha_file(&p)? != text(f, "sha")? {
             if !saved || save.join(n).is_file() {
-                println!("  {n} : modifie depuis, laisse tel quel / changed since, left alone");
+                println!("  {n} : 文件已被外部修改，保持原样 / changed since, left alone");
             }
             continue;
         }
