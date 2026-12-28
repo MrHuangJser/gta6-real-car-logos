@@ -1,11 +1,12 @@
-//! logos-installeur: rebuilds the logo patches from the player's own copy of the game.
+//! logos-installer: rebuilds the logo patches from the player's own copy of the game.
 //! The package (logos.pak) holds only differences: nothing in it can be used without the game's files.
 //!
-//!   logos-installeur [--jeu <folder>] [--mods <folder>] [--pak <logos.pak>] [--dll <carswap.dll>] [--en-names] [--oui]
-//!   logos-installeur --patch-zh <game> <mods>                       rebuild & install zh-CN names patch only
-//!   logos-installeur --retour [--mods <folder>] [--oui]             undo
-//!   logos-installeur --fabriquer <game> <logos.pak> <plan.json>...  author: makes the package
-//!   logos-installeur --exporter <game> <logos.pak> <folder>         author: only builds the patches
+//!   logos-installer [--game <folder>] [--mods <folder>] [--pak <logos.pak>] [--dll <carswap.dll>] [--en-names] [--yes]
+//!   logos-installer --patch-zh <game> <mods>                       rebuild & install zh-CN names patch only
+//!   logos-installer --undo [--mods <folder>]                       undo
+//!   logos-installer --fabriquer <game> <logos.pak> <plan.json>...  author: makes the package
+//!   logos-installer --exporter <game> <logos.pak> <folder>         author: only builds the patches
+//! (--jeu, --oui and --retour, the names of before 2.2, still work.)
 //!
 //! The game's files are only read.
 mod zh_cn;
@@ -23,8 +24,8 @@ use vicerpf_core::write::{naming, plan_in_place, Change, InPlace};
 
 const MAGIC: &[u8; 8] = b"LOGOPAK1";
 const DLL: &str = "carswap.dll";
-const SAVE: &str = "logos-sauvegarde";
-const TEMP: &str = "logos-en-cours";
+mod product; // what differs between Real Car Logos and Welcome to Miami
+use product::{NAME, NEEDS, NO_ROOM, PAK, SAVE, TEMP, THINGS};
 
 fn sha(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
@@ -181,7 +182,7 @@ fn named(exe: &Exe, a: &Archive, n: &str) -> (u64, Option<u8>, Option<u32>) {
 }
 fn find<'a>(exe: &Exe, a: &'a Archive, n: &str) -> Result<&'a Entry> {
     let (name, ty, _) = named(exe, a, n);
-    a.entries.iter().find(|e| e.name == name && e.ty == ty).with_context(|| format!("{}: 未找到 {n} / not found", a.label))
+    a.entries.iter().find(|e| e.name == name && e.ty == ty).with_context(|| format!("{}: 未找到 {n} / {n} not found", a.label))
 }
 fn nested_of(p: &Value) -> Vec<String> {
     p["nested"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
@@ -317,11 +318,11 @@ fn carpatch(exe: &Exe, archive: &Path, a: &Archive, items: Vec<Item>, join: bool
 // ---- pictures: replaced where they stand, same length ----
 
 /// The places (where, length) and, one after the other, the new bytes mixed with the game's own (xor).
-fn raw_carpatch(archive: &Path, places: &[(u64, usize)], mixed: &[u8]) -> Result<Vec<u8>> {
+fn raw_carpatch(archive: &Path, flag: u32, places: &[(u64, usize)], mixed: &[u8]) -> Result<Vec<u8>> {
     let size = std::fs::metadata(archive)?.len();
     let file = FileSource(archive.to_path_buf());
     let mut f = b"CARPATCH".to_vec();
-    for v in [2u32, 0, places.len() as u32, 0] {
+    for v in [2u32, flag, places.len() as u32, 0] {
         f.extend_from_slice(&v.to_le_bytes());
     }
     f.extend_from_slice(&size.to_le_bytes());
@@ -342,9 +343,17 @@ fn raw_carpatch(archive: &Path, places: &[(u64, usize)], mixed: &[u8]) -> Result
     Ok(f)
 }
 
+/// A short mark of what the game holds at each place.
+fn place_marks(archive: &Path, places: &[(u64, usize)]) -> Result<Vec<String>> {
+    let file = FileSource(archive.to_path_buf());
+    places.iter().map(|&(at, len)| Ok(sha(&file.read_at(at, len)?)[..16].to_string())).collect()
+}
+
 /// Reads such a patch back: its places and mixed bytes.
-fn raw_parts(b: &[u8]) -> Result<(Vec<(u64, usize)>, Vec<u8>)> {
-    ensure!(b.len() > 32 && &b[..8] == b"CARPATCH" && b[12..16] == [0; 4], "not a patch of pictures");
+fn raw_parts(b: &[u8]) -> Result<(u32, Vec<(u64, usize)>, Vec<u8>)> {
+    ensure!(b.len() > 32 && &b[..8] == b"CARPATCH" && b[8..12] == [2, 0, 0, 0], "not a patch of pictures");
+    let flag = u32::from_le_bytes(b[12..16].try_into()?);
+    ensure!(flag <= 1, "not a patch of pictures");
     let n = u32::from_le_bytes(b[16..20].try_into()?);
     let (mut at, mut places, mut mixed) = (32, Vec::new(), Vec::new());
     for _ in 0..n {
@@ -358,7 +367,7 @@ fn raw_parts(b: &[u8]) -> Result<(Vec<(u64, usize)>, Vec<u8>)> {
         at += 32 + 2 * len;
     }
     ensure!(at == b.len(), "patch too long");
-    Ok((places, mixed))
+    Ok((flag, places, mixed))
 }
 
 // ---- author ----
@@ -373,14 +382,14 @@ fn make(game: &Path, out: &Path, plans: &[String]) -> Result<()> {
         let archive = game.join(text(&plan, "archive")?);
         if let Some(r) = plan["raw"].as_str() {
             let c = std::fs::read(dir.join(r))?;
-            let (places, mixed) = raw_parts(&c)?;
-            ensure!(raw_carpatch(&archive, &places, &mixed)? == c, "{r}: the differences do not give the patch back");
+            let (flag, places, mixed) = raw_parts(&c)?;
+            ensure!(raw_carpatch(&archive, flag, &places, &mixed)? == c, "{r}: the differences do not give the patch back");
             let mut z = ZlibEncoder::new(Vec::new(), Compression::best());
             z.write_all(&mixed)?;
             let z = z.finish()?;
             println!("{}: {} places, {} -> {} bytes", text(&plan, "out")?, places.len(), c.len(), z.len());
             list.push(json!({"archive": plan["archive"], "size": std::fs::metadata(&archive)?.len(), "out": plan["out"], "bytes": c.len(), "sha": sha(&c),
-                "places": places, "entries": [{"at": blob.len(), "len": z.len()}]}));
+                "flag": flag, "places": places, "olds": place_marks(&archive, &places)?, "entries": [{"at": blob.len(), "len": z.len()}]}));
             blob.extend_from_slice(&z);
             continue;
         }
@@ -423,35 +432,39 @@ struct Pack {
     blob: usize,
 }
 fn open_pack(p: &Path) -> Result<Pack> {
-    let data = std::fs::read(p).with_context(|| format!("{} : 文件未找到，请完整解压整个压缩包 / unzip the whole folder", p.display()))?;
-    ensure!(data.len() > 16 && &data[..8] == MAGIC, "logos.pak : 文件已损坏 / damaged file");
+    let data = std::fs::read(p).with_context(|| format!("{}: 文件未找到，请完整解压整个压缩包 / not found, unzip the whole folder", p.display()))?;
+    ensure!(data.len() > 16 && &data[..8] == MAGIC, ".pak 文件已损坏，请重新下载压缩包 / the .pak file: damaged file, download the zip again");
     let n = u64::from_le_bytes(data[8..16].try_into()?) as usize;
-    let head = serde_json::from_slice(data.get(16..16usize.saturating_add(n)).context("logos.pak : 文件已损坏 / damaged file")?)?;
+    let head = serde_json::from_slice(data.get(16..16usize.saturating_add(n)).context(".pak 文件已损坏，请重新下载压缩包 / the .pak file: damaged file, download the zip again")?)?;
     Ok(Pack { head, data, blob: 16 + n })
 }
 fn patches(p: &Pack) -> Result<&Vec<Value>> {
-    p.head["patches"].as_array().context("logos.pak : 文件已损坏 / damaged file")
+    p.head["patches"].as_array().context(".pak 文件已损坏，请重新下载压缩包 / the .pak file: damaged file, download the zip again")
 }
-
-const VERSION: &str = "不支持的游戏版本（仅支持 Xbox 1.0.2.1） / not the supported game version (Xbox 1.0.2.1)";
-
-const NO_ROOM: &str = "写入失败（至少需要 3 GB 可用空间） / cannot write (3 GB free needed)";
 
 const ZH_PATCH_NAME: &str = "noms_chinesesimp.carpatch";
 
 fn packed<'a>(pack: &'a Pack, e: &Value) -> Result<&'a [u8]> {
     let at = pack.blob + e["at"].as_u64().context("at")? as usize;
-    pack.data.get(at..at + e["len"].as_u64().context("len")? as usize).context("logos.pak : 文件已损坏 / damaged file")
+    pack.data.get(at..at + e["len"].as_u64().context("len")? as usize).context(".pak 文件已损坏，请重新下载压缩包 / the .pak file: damaged file, download the zip again")
 }
 
-fn check_game(game: &Path, pack: &Pack) -> Result<()> {
-    ensure!(game.join("game_scarlett_master.exe").is_file(), "{} : 不是有效的游戏目录（缺少 game_scarlett_master.exe） / not the game folder", game.display());
+/// The game's folder; the archives whose size is not the expected one (or that are missing).
+fn check_game(game: &Path, pack: &Pack) -> Result<Vec<String>> {
+    ensure!(game.join("game_scarlett_master.exe").is_file(), "{}: 不是有效的游戏目录（缺少 game_scarlett_master.exe） / not the game folder (no game_scarlett_master.exe in it)", game.display());
+    let mut odd: Vec<String> = Vec::new();
     for p in patches(pack)? {
-        let f = game.join(text(p, "archive")?);
-        let n = std::fs::metadata(&f).with_context(|| format!("{} 未找到 / not found", f.display()))?.len();
-        ensure!(Some(n) == p["size"].as_u64(), "{} : {VERSION}", f.display());
+        let n = text(p, "archive")?;
+        let what = match std::fs::metadata(game.join(n)) {
+            Ok(m) if Some(m.len()) == p["size"].as_u64() => continue,
+            Ok(m) => format!("{n}: 实际 {} 字节，预期 {} 字节 / {} bytes, {} expected", m.len(), p["size"], m.len(), p["size"]),
+            Err(_) => format!("{n}: 未找到 / not found"),
+        };
+        if !odd.contains(&what) {
+            odd.push(what);
+        }
     }
-    Ok(())
+    Ok(odd)
 }
 
 fn build_zh_cn_carpatch(exe: &Exe, game: &Path) -> Result<Vec<u8>> {
@@ -468,52 +481,150 @@ fn build_zh_cn_carpatch(exe: &Exe, game: &Path) -> Result<Vec<u8>> {
     carpatch(exe, &archive, &a, items, false)
 }
 
-fn build_all(game: &Path, pack: &Pack, to: &Path, use_zh_cn: bool) -> Result<()> {
+/// Builds one patch. Not the expected game files: an error, or with `loose` what still matches (None: nothing does).
+/// The offsets, sizes and original bytes always come from the player's own archive, so what is built fits it.
+fn build_one(exe: &Exe, game: &Path, pack: &Pack, p: &Value, loose: bool, left: &mut Vec<String>) -> Result<Option<Vec<u8>>> {
+    let out = text(p, "out")?;
+    let archive = game.join(text(p, "archive")?);
+    if !p["places"].is_null() {
+        let mut places: Vec<(u64, usize)> = serde_json::from_value(p["places"].clone())?;
+        let mut d = Vec::new();
+        ZlibDecoder::new(packed(pack, &p["entries"][0])?).read_to_end(&mut d)?;
+        if loose {
+            let size = std::fs::metadata(&archive)?.len();
+            let marks: Vec<String> = serde_json::from_value(p["olds"].clone())?;
+            ensure!(marks.len() == places.len(), ".pak 文件已损坏，请重新下载压缩包 / the .pak file: damaged file, download the zip again");
+            let (mut kept, mut mixed, mut used) = (Vec::new(), Vec::new(), 0);
+            for (&(at, len), mark) in places.iter().zip(&marks) {
+                let m = d.get(used..used + len).context("pictures cut short")?;
+                used += len;
+                if at + len as u64 <= size && place_marks(&archive, &[(at, len)])?[0] == *mark {
+                    kept.push((at, len));
+                    mixed.extend_from_slice(m);
+                }
+            }
+            if kept.len() < places.len() {
+                left.push(format!("{out}: 跳过 {}/{} 张贴图 / {} of {} pictures", places.len() - kept.len(), places.len(), places.len() - kept.len(), places.len()));
+            }
+            if kept.is_empty() {
+                return Ok(None);
+            }
+            (places, d) = (kept, mixed);
+        }
+        let flag = p["flag"].as_u64().unwrap_or(0) as u32;
+        ensure!(flag <= 1, ".pak 文件已损坏，请重新下载压缩包 / the .pak file: damaged file, download the zip again");
+        let c = raw_carpatch(&archive, flag, &places, &d)?;
+        ensure!(loose || sha(&c) == text(p, "sha")?, "游戏文件与预期版本不符 / not the expected game files");
+        return Ok(Some(c));
+    }
+    let a = descend(exe, Archive::open(exe, &archive)?, &nested_of(p))?;
+    let (mut items, mut other) = (Vec::new(), 0);
+    let entries = p["entries"].as_array().context("no entries")?;
+    for e in entries {
+        let name = text(e, "name")?;
+        let old = find(exe, &a, name).and_then(|x| a.read(exe, x));
+        let known = matches!(&old, Ok(b) if sha(b) == text(e, "old")?);
+        if !known {
+            ensure!(loose, "{name}: {}", old.err().map_or("游戏文件与预期版本不符 / not the expected game file".to_string(), |x| format!("{x:#}")));
+            other += 1;
+            continue;
+        }
+        let mut d = Vec::new();
+        ZlibDecoder::new(packed(pack, e)?).read_to_end(&mut d)?;
+        let new = patch(&old?, &d)?;
+        ensure!(sha(&new) == text(e, "new")?, "{name}: 结果校验失败 / unexpected result");
+        items.push(Item { name: name.into(), bytes: new, virt: e["virt"].as_u64() });
+    }
+    if other > 0 {
+        left.push(format!("{out}: 跳过 {other}/{} 个文件 / {other} of {} files", entries.len(), entries.len()));
+    }
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let c = carpatch(exe, &archive, &a, items, p["join"] == true)?;
+    ensure!(loose || sha(&c) == text(p, "sha")?, "结果校验失败 / unexpected result");
+    Ok(Some(c))
+}
+
+/// Builds every patch in `to`; the names of those made. `go_on` is asked once, at the first game file that is not the
+/// expected one: no stops everything, yes leaves out what does not match.
+fn build_all(
+    game: &Path,
+    pack: &Pack,
+    to: &Path,
+    mut loose: bool,
+    use_zh_cn: bool,
+    go_on: &dyn Fn(&str) -> Result<bool>,
+) -> Result<(Vec<String>, Vec<String>)> {
     let exe = Exe::load(&game.join("game_scarlett_master.exe"))?;
     let list = patches(pack)?;
+    let (mut made, mut left) = (Vec::new(), Vec::new());
     for (k, p) in list.iter().enumerate() {
         let out = text(p, "out")?;
-        ensure!(Path::new(out).components().count() == 1 && out.ends_with(".carpatch"), "logos.pak : 文件名非法 / bad name");
+        ensure!(Path::new(out).components().count() == 1 && out.ends_with(".carpatch"), ".pak 文件名非法 / the .pak file: bad name");
         if use_zh_cn && out.eq_ignore_ascii_case(ZH_PATCH_NAME) {
             println!("  [{}/{}] {out} (简体中文真车名汉化 / zh-CN localized)", k + 1, list.len());
-            let c = build_zh_cn_carpatch(&exe, game)?;
-            std::fs::write(to.join(out), &c).with_context(|| format!("{out} : {NO_ROOM}"))?;
+            let mut r = build_zh_cn_carpatch(&exe, game);
+            for _ in 0..2 {
+                if r.is_ok() {
+                    break;
+                }
+                r = build_zh_cn_carpatch(&exe, game);
+            }
+            match r {
+                Ok(c) => {
+                    std::fs::write(to.join(out), &c).with_context(|| format!("{out}: 写入失败 / {NO_ROOM}"))?;
+                    made.push(out.to_string());
+                }
+                Err(e) => {
+                    if !loose {
+                        ensure!(
+                            go_on(&format!("{out}: {e:#}"))?,
+                            "已取消，未做任何修改 / cancelled, nothing was changed"
+                        );
+                        loose = true;
+                    }
+                    left.push(format!("{out}: 全部跳过 / all of it ({e:#})"));
+                }
+            }
             continue;
         }
         println!("  [{}/{}] {out}", k + 1, list.len());
-        let archive = game.join(text(p, "archive")?);
-        if !p["places"].is_null() {
-            let places: Vec<(u64, usize)> = serde_json::from_value(p["places"].clone())?;
-            let mut d = Vec::new();
-            ZlibDecoder::new(packed(pack, &p["entries"][0])?).read_to_end(&mut d)?;
-            let c = raw_carpatch(&archive, &places, &d)?;
-            ensure!(sha(&c) == text(p, "sha")?, "{out} : {VERSION}");
-            std::fs::write(to.join(out), &c).with_context(|| format!("{out} : {NO_ROOM}"))?;
-            continue;
+        // read again before giving up: an unstable computer fails at random
+        let mut r = build_one(&exe, game, pack, p, false, &mut left);
+        for _ in 0..2 {
+            if r.is_ok() {
+                break;
+            }
+            r = build_one(&exe, game, pack, p, false, &mut left);
         }
-        let a = descend(&exe, Archive::open(&exe, &archive)?, &nested_of(p))?;
-        let mut items = Vec::new();
-        for e in p["entries"].as_array().context("no entries")? {
-            let name = text(e, "name")?;
-            let old = a.read(&exe, find(&exe, &a, name)?)?;
-            ensure!(sha(&old) == text(e, "old")?, "{name} : {VERSION}");
-            let mut d = Vec::new();
-            ZlibDecoder::new(packed(pack, e)?).read_to_end(&mut d)?;
-            let new = patch(&old, &d)?;
-            ensure!(sha(&new) == text(e, "new")?, "{name} : 结果校验失败 / unexpected result");
-            items.push(Item { name: name.into(), bytes: new, virt: e["virt"].as_u64() });
+        if let Err(e) = r {
+            if !loose {
+                ensure!(go_on(&format!("{out}: {e:#}"))?, "已取消，未做任何修改 / cancelled, nothing was changed");
+                loose = true;
+            }
+            r = build_one(&exe, game, pack, p, true, &mut left);
         }
-        let c = carpatch(&exe, &archive, &a, items, p["join"] == true)?;
-        ensure!(sha(&c) == text(p, "sha")?, "{out} : 结果校验失败 / unexpected result");
-        std::fs::write(to.join(out), &c).with_context(|| format!("{out} : {NO_ROOM}"))?;
+        match r {
+            Ok(Some(c)) => {
+                std::fs::write(to.join(out), &c).with_context(|| format!("{out}: 写入失败 / {NO_ROOM}"))?;
+                made.push(out.to_string());
+            }
+            Ok(None) => {}
+            Err(e) => left.push(format!("{out}: 全部跳过 / all of it ({e:#})")),
+        }
     }
-    Ok(())
+    ensure!(
+        !made.is_empty(),
+        "没有任何游戏文件匹配：本 Mod 针对 Xbox 1.0.2.1 制作 / none of the game's files match: this mod is made for the Xbox version 1.0.2.1"
+    );
+    Ok((made, left))
 }
 
 fn patch_zh_only(game: &Path, mods: &Path) -> Result<()> {
     ensure!(game.join("game_scarlett_master.exe").is_file(), "{} : 不是有效的游戏目录（缺少 game_scarlett_master.exe） / not the game folder", game.display());
-    ensure!(mods.is_dir(), "{} : mods 目录不存在 / no such folder", mods.display());
-    not_running()?;
+    let mods = mods_folder(Some(mods.to_string_lossy().into_owned()))?;
+    not_running(&mods)?;
     println!("正在构建简体中文真实车名补丁 {ZH_PATCH_NAME} ...");
     let exe = Exe::load(&game.join("game_scarlett_master.exe"))?;
     let c = build_zh_cn_carpatch(&exe, game)?;
@@ -521,8 +632,8 @@ fn patch_zh_only(game: &Path, mods: &Path) -> Result<()> {
     let car = mods.join("carswap");
     std::fs::create_dir_all(&car)?;
     let target = car.join(ZH_PATCH_NAME);
-    std::fs::write(&target, &c).with_context(|| format!("{ZH_PATCH_NAME} : {NO_ROOM}"))?;
-    // Keep logos-sauvegarde/liste.json SHA in sync so Desinstaller.bat cleanly removes it later.
+    std::fs::write(&target, &c).with_context(|| format!("{ZH_PATCH_NAME}: 写入失败 / {NO_ROOM}"))?;
+    // Keep logos-sauvegarde/liste.json SHA in sync so Uninstall.bat cleanly removes it later.
     let lp = car.join(SAVE).join("liste.json");
     if lp.is_file() {
         let mut list: Value = serde_json::from_slice(&std::fs::read(&lp)?)?;
@@ -547,7 +658,7 @@ fn ask(q: &str) -> Result<String> {
     Ok(s.trim().trim_matches('"').trim().to_string())
 }
 fn yes(q: &str) -> Result<bool> {
-    Ok(matches!(ask(q)?.to_lowercase().as_str(), "o" | "oui" | "y" | "yes" | "是"))
+    Ok(matches!(ask(q)?.to_lowercase().as_str(), "y" | "yes" | "o" | "oui" | "是"))
 }
 
 fn mods_folder(given: Option<String>) -> Result<PathBuf> {
@@ -556,27 +667,50 @@ fn mods_folder(given: Option<String>) -> Result<PathBuf> {
         None => {
             let found: Vec<PathBuf> = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("VIctorySuspect").join("mods")).into_iter().filter(|p| p.is_dir()).collect();
             match found.first() {
-                Some(p) if yes(&format!("\n检测到 mods 目录 : {}\n是否使用此目录？ / Use this mods folder? (y/n)", p.display()))? => p.clone(),
-                _ => PathBuf::from(ask("\n请粘贴你的 mods 文件夹路径（例如 vodka-win64\\mods）/\nPaste the path of your mods folder:")?),
+                Some(p) if yes(&format!("\n检测到 mods 目录: {}\n是否使用此目录？ / Use it? (y/n)", p.display()))? => p.clone(),
+                _ => PathBuf::from(ask("\n请粘贴你的 mods 文件夹路径（或启动器根目录，例如 vodka-win64\\mods）/\nPaste the path of your mods folder:")?),
             }
         }
     };
-    ensure!(m.is_dir(), "{} : 目录不存在 / no such folder", m.display());
+    ensure!(m.is_dir(), "{}: 目录不存在 / no such folder", m.display());
+    // the launcher's own folder was given
+    let inside = m.join("mods");
+    if !m.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods")) && inside.is_dir() {
+        return Ok(inside);
+    }
     Ok(m)
 }
 
-fn not_running() -> Result<()> {
+fn not_running(mods: &Path) -> Result<()> {
     if cfg!(feature = "essai") {
         return Ok(());
     }
     let o = std::process::Command::new("tasklist").args(["/fo", "csv", "/nh"]).output().context("tasklist")?;
     for l in String::from_utf8_lossy(&o.stdout).to_lowercase().lines() {
         let n = l.trim_start_matches('"');
-        if ["vodka", "victory", "larp", "beer"].iter().any(|p| n.starts_with(p)) {
-            bail!("请先关闭游戏及其启动器后重试 / close the game and its launcher, then retry ({})", n.split('"').next().unwrap_or(""));
+        if ["vodka", "victory", "larp", "lmb", "beer", "hustler", "tequila", "bandaid", "darner"].iter().any(|p| n.starts_with(p)) {
+            bail!("请先关闭游戏及其启动器后重试 / close the game and its launcher, then try again ({} is running)", n.split('"').next().unwrap_or(""));
         }
     }
+    // whatever the launcher is called: a library in use cannot be opened for writing
+    if let Err(e) = std::fs::OpenOptions::new().write(true).open(mods.join(DLL)) {
+        ensure!(e.raw_os_error() != Some(32), "请先关闭游戏及其启动器后重试 / close the game and its launcher, then try again ({DLL} is in use)");
+    }
     Ok(())
+}
+
+/// The patches in the folder that are not in `ours`.
+fn other_patches(car: &Path, ours: &[&str]) -> Result<Vec<String>> {
+    let mut others = Vec::new();
+    if car.is_dir() {
+        for e in std::fs::read_dir(car)? {
+            let n = e?.file_name().to_string_lossy().into_owned();
+            if n.to_lowercase().ends_with(".carpatch") && !ours.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
+                others.push(n);
+            }
+        }
+    }
+    Ok(others)
 }
 
 /// Puts back what `save` holds and takes away the files it lists as ours.
@@ -590,20 +724,28 @@ fn undo(mods: &Path) -> Result<bool> {
     let list: Value = serde_json::from_slice(&std::fs::read(&lp)?)?;
     let files = list["files"].as_array().context("liste.json")?;
     let place = |n: &str| if n == DLL { mods.join(n) } else { car.join(n) };
+    let ours: Vec<&str> = files.iter().map(|f| text(f, "name")).collect::<Result<_>>()?;
+    let others = other_patches(&car, &ours)?;
+    // another mod came after this one and uses the same loader: it stays
+    let shared = others.iter().any(|o| !list["others"].as_array().is_some_and(|k| k.iter().any(|k| k.as_str() == Some(o))));
     for f in files {
         let n = text(f, "name")?;
         ensure!(Path::new(n).components().count() == 1 && (n == DLL || n.ends_with(".carpatch")), "liste.json");
         if f["saved"].as_bool() == Some(true) {
-            ensure!(save.join(n).is_file() || !place(n).is_file() || sha_file(&place(n))? != text(f, "sha")?, "{n} : 缺少备份文件 / backup missing");
+            ensure!(save.join(n).is_file() || !place(n).is_file() || sha_file(&place(n))? != text(f, "sha")?, "{n}: 缺少备份文件 / backup missing");
         }
     }
     for f in files {
         let (n, saved) = (text(f, "name")?, f["saved"].as_bool() == Some(true));
         let p = place(n);
+        if n == DLL && shared && p.is_file() {
+            let _ = std::fs::remove_file(save.join(n));
+            continue;
+        }
         // a file that someone changed since is not ours any more
         if p.is_file() && sha_file(&p)? != text(f, "sha")? {
             if !saved || save.join(n).is_file() {
-                println!("  {n} : 文件已被外部修改，保持原样 / changed since, left alone");
+                println!("  {n}: 文件已被外部修改，保持原样 / changed since, left alone");
             }
             continue;
         }
@@ -615,6 +757,11 @@ fn undo(mods: &Path) -> Result<bool> {
         } else if p.is_file() {
             std::fs::remove_file(&p)?;
         }
+    }
+    // the loader of a mod that is gone, left for this one: nobody needs it any more
+    let dll = place(DLL);
+    if !ours.contains(&DLL) && other_patches(&car, &[])?.is_empty() && dll.is_file() && list["dll"].as_str() == Some(&sha_file(&dll)?) {
+        std::fs::remove_file(&dll)?;
     }
     std::fs::remove_file(&lp)?;
     let _ = std::fs::remove_dir(&save); // only when empty
@@ -631,62 +778,77 @@ fn install(
     use_zh_cn: bool,
 ) -> Result<()> {
     let here = std::env::current_exe()?.parent().context("no folder")?.to_path_buf();
-    let pak_file = pak.map(PathBuf::from).unwrap_or_else(|| here.join("logos.pak"));
+    let pak_file = pak.map(PathBuf::from).unwrap_or_else(|| here.join(PAK));
     let pack = open_pack(&pak_file)?;
     let dll = dll_path.map(PathBuf::from).unwrap_or_else(|| here.join(DLL));
-    ensure!(dll.is_file(), "缺少 {DLL}（{}）：请完整解压压缩包 / unzip the whole folder", dll.display());
+    ensure!(dll.is_file(), "缺少 {DLL}（{}）：请完整解压整个压缩包 / {DLL} is missing: unzip the whole folder", dll.display());
     let game = PathBuf::from(match game {
         Some(g) => g,
         None => ask("请粘贴游戏目录路径（包含 game_scarlett_master.exe 的文件夹）/\nPaste the path of the game folder (the one with game_scarlett_master.exe):")?,
     });
-    check_game(&game, &pack)?;
+    let odd = check_game(&game, &pack)?;
+    let go_on = |what: &str| -> Result<bool> {
+        println!("\n警告：你的游戏文件与本 Mod 所针对的版本（Xbox 1.0.2.1）不完全一致。\nWARNING: your game files are not the ones this mod was made for (Xbox version 1.0.2.1).\n  {what}");
+        println!("这通常发生在其他游戏版本或已被其他 Mod 修改的文件上。");
+        println!("This happens with another game version, or files changed by another mod.");
+        println!("仍可继续安装：所有匹配的部分会正常生效，不匹配的部分保留原版外观。");
+        println!("You can continue: everything that still matches is installed, the rest keeps its original look.");
+        println!("安装过程不会修改任何游戏本体文件，运行 Uninstall.bat 即可完整卸载。");
+        println!("Your game files are never changed, and Uninstall.bat removes the mod.");
+        Ok(sure || yes("是否仍要继续？ / Continue anyway? (y/n)")?)
+    };
+    if !odd.is_empty() {
+        ensure!(go_on(&odd.join("\n  "))?, "已取消，未做任何修改 / cancelled, nothing was changed");
+    }
     let mods = mods_folder(mods)?;
-    not_running()?;
+    not_running(&mods)?;
     let car = mods.join("carswap");
     let ours: Vec<&str> = patches(&pack)?.iter().map(|p| text(p, "out")).collect::<Result<_>>()?;
-    let mut others = Vec::new();
-    if car.is_dir() {
-        for e in std::fs::read_dir(&car)? {
-            let n = e?.file_name().to_string_lossy().into_owned();
-            if n.to_lowercase().ends_with(".carpatch") && !ours.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
-                others.push(n);
-            }
-        }
-    }
+    let others = other_patches(&car, &ours)?;
     if !others.is_empty() {
-        println!("\n注意：检测到其他 carswap 补丁：{}\n若修改了相同车辆，可能会与真实车标或对方 Mod 冲突。\nWARNING: other carswap patches are already there; those changing the same cars will conflict.", others.join(", "));
-        ensure!(sure || yes("是否继续？ / Continue? (y/n)")?, "已取消 / cancelled");
+        println!("\n注意：检测到其他 carswap 补丁：{}\n若修改了相同 {THINGS}，可能会导致部分补丁冲突。（Real Car Logos 与 Welcome to Miami 兼容，可继续安装。）\nWARNING: other carswap patches are already there: {}\nIf they change the same {THINGS}, some of them will not work.\n(Real Car Logos and Welcome to Miami are made to work together: continue.)", others.join(", "), others.join(", "));
+        ensure!(sure || yes("是否继续？ / Continue? (y/n)")?, "已取消，未做任何修改 / cancelled, nothing was changed");
     }
-    println!("\n正在根据你的游戏文件构建补丁（需约 2~3 分钟与 3 GB 可用空间）/\nBuilding from your game, a few minutes (3 GB free needed)...");
+    println!("\n正在根据你的游戏文件构建补丁（{NEEDS}）/\nBuilding from your game ({NEEDS})...");
     let temp = car.join(TEMP);
     std::fs::create_dir_all(&temp)?;
-    let r = build_all(&game, &pack, &temp, use_zh_cn).and_then(|_| {
+    let r = build_all(&game, &pack, &temp, !odd.is_empty(), use_zh_cn, &go_on).and_then(|(made, left)| {
         std::fs::copy(&dll, temp.join(DLL))?;
-        not_running()?;
+        not_running(&mods)?;
         undo(&mods)?; // a former install of this mod: back to what was there before it
         let save = car.join(SAVE);
         std::fs::create_dir_all(&save)?;
         let mut files = Vec::new();
-        let names: Vec<&str> = ours.iter().copied().chain([DLL]).collect();
+        // the same loader already there (put by the other mod): left to its owner
+        let dll_same = mods.join(DLL).is_file() && sha_file(&mods.join(DLL))? == sha_file(&temp.join(DLL))?;
+        let names: Vec<&str> = made.iter().map(String::as_str).chain(if dll_same { None } else { Some(DLL) }).collect();
         let place = |n: &str| if n == DLL { mods.join(n) } else { car.join(n) };
         for n in &names {
             files.push(json!({"name": n, "sha": sha_file(&temp.join(n))?, "saved": place(n).is_file()}));
         }
-        std::fs::write(save.join("liste.json"), serde_json::to_vec_pretty(&json!({ "files": files }))?)?;
+        std::fs::write(save.join("liste.json"), serde_json::to_vec_pretty(&json!({ "files": files, "others": others, "dll": sha_file(&temp.join(DLL))? }))?)?;
         for n in &names {
             if place(n).is_file() {
                 std::fs::rename(place(n), save.join(n))?;
             }
             std::fs::rename(temp.join(n), place(n))?;
         }
-        Ok(())
+        Ok((made.len(), left))
     });
     let _ = std::fs::remove_dir_all(&temp);
     if r.is_err() {
         let _ = std::fs::remove_dir(&car); // only when empty
     }
-    r?;
-    println!("\n安装完成 / Installed in {}\n提示：如启动器启用了 dstorage 缓存（Vodka/VIctory/LMB/BEER），请先清空缓存目录中的 dstorage 文件夹。\n如需卸载请运行 Desinstaller.bat / To remove: Desinstaller.bat", mods.display());
+    let (made, left) = r?;
+    println!("\n安装完成 / Installed in {} ({made}/{} 个补丁 / {made} of {} patches)", mods.display(), ours.len(), ours.len());
+    if !left.is_empty() {
+        println!("\n以下项因游戏文件差异已跳过，保留原版外观 / Left out, because your game files are different there (the original stays):");
+        for l in &left {
+            println!("  {l}");
+        }
+    }
+    println!("\n提示：如启动器启用了 dstorage 缓存（Vodka/VIctory/LMB/BEER），请先关闭游戏并清空缓存目录中的 dstorage 文件夹。");
+    println!("如需卸载请运行 Uninstall.bat / To remove the mod: Uninstall.bat");
     Ok(())
 }
 
@@ -699,8 +861,11 @@ fn run(args: Vec<String>) -> Result<()> {
         Some("--exporter") => {
             ensure!(args.len() == 4, "--exporter <game> <logos.pak> <folder>");
             let pack = open_pack(Path::new(&args[2]))?;
-            check_game(Path::new(&args[1]), &pack)?;
-            return build_all(Path::new(&args[1]), &pack, Path::new(&args[3]), true);
+            ensure!(
+                check_game(Path::new(&args[1]), &pack)?.is_empty(),
+                "游戏文件与预期版本不符 / not the expected game files"
+            );
+            return build_all(Path::new(&args[1]), &pack, Path::new(&args[3]), false, true, &|what| bail!("{what}")).map(|_| ());
         }
         Some("--patch-zh") => {
             ensure!(args.len() == 3, "--patch-zh <game> <mods>");
@@ -713,19 +878,19 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--jeu" => game = Some(it.next().context("--jeu <folder>")?),
+            "--game" | "--jeu" => game = Some(it.next().context("--game <folder>")?),
             "--mods" => mods = Some(it.next().context("--mods <folder>")?),
             "--pak" => pak = Some(it.next().context("--pak <logos.pak>")?),
             "--dll" => dll = Some(it.next().context("--dll <carswap.dll>")?),
-            "--retour" => back = true,
-            "--oui" => sure = true,
+            "--undo" | "--retour" => back = true,
+            "--yes" | "--oui" => sure = true,
             "--en-names" => use_zh_cn = false,
             _ => bail!("未知选项 / unknown option: {a}"),
         }
     }
     if back {
         let mods = mods_folder(mods)?;
-        not_running()?;
+        not_running(&mods)?;
         ensure!(undo(&mods)?, "该目录未安装此 Mod / this mod is not installed there");
         println!("\n卸载完成，目录已恢复原状 / Removed, everything is as before");
         return Ok(());
@@ -734,7 +899,7 @@ fn run(args: Vec<String>) -> Result<()> {
 }
 
 fn main() {
-    println!("GTA VI 真实车标与简体中文真车名 / Real car logos (zh-CN) - {}\n", env!("CARGO_PKG_VERSION"));
+    println!("GTA VI 真实车标与简体中文真车名 / {NAME} (zh-CN) - {}\n", env!("CARGO_PKG_VERSION"));
     if let Err(e) = run(std::env::args().skip(1).collect()) {
         println!("\n错误 / ERROR: {e:#}");
         std::process::exit(1);

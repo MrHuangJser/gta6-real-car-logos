@@ -290,7 +290,29 @@ mod tests {
     fn embedded_json_loads_cleanly() {
         let idb = load_table_mappings("idb_vehicle").unwrap();
         let glb = load_table_mappings("global").unwrap();
-        assert_eq!(idb.len(), 185);
-        assert_eq!(glb.len(), 487);
+        assert_eq!(idb.len(), 191);
+        assert_eq!(glb.len(), 509);
+
+        let idb_map: HashMap<usize, (&str, &str)> = idb.iter().map(|e| (e.idx, (e.orig.as_str(), e.zh.as_str()))).collect();
+        let glb_map: HashMap<usize, (&str, &str)> = glb.iter().map(|e| (e.idx, (e.orig.as_str(), e.zh.as_str()))).collect();
+
+        // v2.2 renamed vehicles (shifter / feroci / intruder)
+        assert_eq!(idb_map.get(&31), Some(&("速达", "全顺")));
+        assert_eq!(idb_map.get(&84), Some(&("'98超速", "'98 Aristo")));
+        assert_eq!(idb_map.get(&175), Some(&("入侵者", "Q45")));
+        assert_eq!(glb_map.get(&4804), Some(&("威皮速达", "福特全顺")));
+        assert_eq!(glb_map.get(&16248), Some(&("'98卡林超速", "'98 丰田 Aristo")));
+        assert_eq!(glb_map.get(&21748), Some(&("卡林入侵者", "英菲尼迪 Q45")));
+
+        // v2.2 new vehicles & makers
+        assert_eq!(glb_map.get(&12340), Some(&("莫坎不法之徒", "庞巴迪不法之徒")));
+        assert_eq!(glb_map.get(&34602), Some(&("'78鱼鹰安旅者", "'78 弗利特伍德 Pace Arrow 房车")));
+        assert_eq!(glb_map.get(&10765), Some(&("'99杰克西皮农耕机", "'99 约翰迪尔 7810")));
+        assert_eq!(glb_map.get(&25716), Some(&("HVY拓荒者", "奥什科什 HEMTT")));
+        assert_eq!(glb_map.get(&33325), Some(&("乔氏MB2-10", "彼得比尔特 537")));
+        assert_eq!(glb_map.get(&19387), Some(&("'81乔氏魅影改装版", "'81 彼得比尔特 359")));
+        assert_eq!(glb_map.get(&2686), Some(&("海岬", "AMC")));
+        assert_eq!(glb_map.get(&21468), Some(&("埃努斯", "劳斯莱斯")));
+        assert_eq!(glb_map.get(&28239), Some(&("浪子", "悍马")));
     }
 }
